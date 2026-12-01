@@ -2,6 +2,9 @@
 import json
 import subprocess
 import traceback
+import tempfile
+import time
+from pathlib import Path
 from threading import Thread
 from http.server import ThreadingHTTPServer
 from playwright.sync_api import sync_playwright, expect
@@ -60,18 +63,30 @@ def run(p, origin, side, mode, automatic):
     if side=="left":
         layout("left",mode)
     primary_x = 1920 if side=="left" else 0
-    browser = p.chromium.launch(channel="chrome",headless=False,
-        args=["--ozone-platform=x11","--force-device-scale-factor=1",
-            f"--window-position={primary_x},0","--window-size=760,540"],
-        ignore_default_args=["--disable-popup-blocking"])
+    profile=tempfile.TemporaryDirectory(prefix="synthetic-chrome-")
+    process=subprocess.Popen(["google-chrome","--no-first-run","--no-default-browser-check",
+        "--remote-debugging-address=127.0.0.1","--remote-debugging-port=0",
+        "--user-data-dir="+profile.name,"--ozone-platform=x11","--force-device-scale-factor=1",
+        f"--window-position={primary_x},0","--window-size=760,540","about:blank"],
+        stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+    browser=None
     try:
-        context=browser.new_context(no_viewport=True)
-        control=context.new_page()
+        portfile=Path(profile.name)/"DevToolsActivePort"
+        deadline=time.monotonic()+20
+        while not portfile.exists() and time.monotonic()<deadline and process.poll() is None:
+            time.sleep(.1)
+        if not portfile.exists():
+            raise RuntimeError("Ordinary Chrome did not expose its local test debugging endpoint")
+        port=portfile.read_text().splitlines()[0]
+        # no_defaults leaves real OS focus and native window size intact.
+        # New Playwright contexts would re-enable the unwanted emulation.
+        browser=p.chromium.connect_over_cdp("http://127.0.0.1:"+port,no_defaults=True)
+        context=browser.contexts[0]
+        control=context.pages[0]
         root=browser.new_browser_cdp_session()
-        cid=root.send("Target.getBrowserContexts")["browserContextIds"][0]
         print("HEADED CHROME:",json.dumps(root.send("Browser.getVersion")),flush=True)
-        fixture.set_permission(root,cid,origin,"window-management","granted")
-        fixture.set_permission(root,cid,origin,"fullscreen","granted" if automatic else "denied",allowWithoutGesture=True)
+        root.send("Browser.setPermission",{"permission":{"name":"window-management"},"origin":origin,"setting":"granted"})
+        root.send("Browser.setPermission",{"permission":{"name":"fullscreen","allowWithoutGesture":True},"origin":origin,"setting":"granted" if automatic else "denied"})
         control.goto(origin)
         cdp=context.new_cdp_session(control)
         window=cdp.send("Browser.getWindowForTarget")
@@ -127,7 +142,16 @@ def run(p, origin, side, mode, automatic):
             expect(audience.locator("#count")).to_have_text("1")
             fixture.check(control.evaluate("probe.launches")==2,"reconnect relaunch without duplicate audience")
     finally:
-        browser.close()
+        if browser:
+            browser.close()
+        if process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+        profile.cleanup()
         layout("off",mode)
 
 def main():
