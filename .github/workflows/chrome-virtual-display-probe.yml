@@ -1,0 +1,93 @@
+name: Synthetic Chrome virtual display capability
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'experiments/chrome-virtual-display/**'
+      - '.github/workflows/chrome-virtual-display-probe.yml'
+permissions:
+  contents: read
+jobs:
+  chrome-probe:
+    if: github.head_ref == 'test/chrome-virtual-display-capabilities'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Record browser version and prepare test dependency
+        run: |
+          google-chrome --version
+          python -m pip install playwright==1.57.0
+      - name: Run real Chrome with synthetic external displays
+        run: |
+          python -m py_compile experiments/chrome-virtual-display/probe.py
+          python experiments/chrome-virtual-display/probe.py
+
+  headed-chrome:
+    if: github.head_ref == 'test/chrome-virtual-display-capabilities'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install free desktop simulation dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends xserver-xorg-core xserver-xorg-video-dummy openbox x11-xserver-utils
+          python -m pip install playwright==1.64.0
+          google-chrome --version
+      - name: Real headed Chrome with two independent OS-level virtual outputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/probe-xorg.conf" <<'EOF'
+          Section "Monitor"
+            Identifier "Monitor0"
+            HorizSync 5-1000
+            VertRefresh 5-200
+            Modeline "probe800" 38.25 800 832 912 1024 600 603 607 624 -hsync +vsync
+            Modeline "probe720" 74.50 1280 1344 1472 1664 720 723 728 748 -hsync +vsync
+            Modeline "probe1080" 173.00 1920 2048 2248 2576 1080 1083 1088 1120 -hsync +vsync
+          EndSection
+          Section "Device"
+            Identifier "Device0"
+            Driver "dummy"
+            VideoRam 256000
+          EndSection
+          Section "Screen"
+            Identifier "Screen0"
+            Device "Device0"
+            Monitor "Monitor0"
+            DefaultDepth 24
+            SubSection "Display"
+              Depth 24
+              Modes "probe800" "probe720" "probe1080"
+              Virtual 4096 2160
+            EndSubSection
+          EndSection
+          EOF
+          sudo Xorg :91 -config "$RUNNER_TEMP/probe-xorg.conf" -noreset -nolisten tcp -ac > "$RUNNER_TEMP/probe-xorg.log" 2>&1 &
+          export DISPLAY=:91
+          for i in $(seq 1 30); do if xrandr -q >/dev/null 2>&1; then break; fi; sleep 1; done
+          xrandr -q || { cat "$RUNNER_TEMP/probe-xorg.log"; exit 1; }
+          for output in DUMMY0 DUMMY1; do
+            for mode in probe800 probe720 probe1080; do xrandr --addmode "$output" "$mode"; done
+          done
+          xrandr --output DUMMY0 --primary --mode probe800 --pos 0x0 --output DUMMY1 --mode probe720 --right-of DUMMY0
+          xrandr --output DUMMY1 --off
+          xrandr --dpi 96
+          openbox > "$RUNNER_TEMP/probe-openbox.log" 2>&1 &
+          wm=$!
+          trap 'kill "$wm" 2>/dev/null || true' EXIT
+          sleep 2
+          python -m py_compile experiments/chrome-virtual-display/headed.py
+          python experiments/chrome-virtual-display/headed.py
