@@ -43,7 +43,7 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends xserver-xorg-core xserver-xorg-video-dummy openbox x11-xserver-utils
-          python -m pip install playwright==1.57.0
+          python -m pip install playwright==1.64.0
           google-chrome --version
       - name: Real headed Chrome with two independent OS-level virtual outputs
         shell: bash
