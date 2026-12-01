@@ -126,7 +126,7 @@ def set_permission(root, cid, origin, name, setting, **extras):
         "setting": setting, "origin": origin, "browserContextId": cid
     })
 
-def probe(p, origin, side, automatic, width=1280, height=720):
+def probe(p, origin, side, automatic, geometry, width=1280, height=720):
     browser = p.chromium.launch(channel="chrome", headless=True,
         ignore_default_args=["--disable-popup-blocking"])
     try:
@@ -190,6 +190,7 @@ def probe(p, origin, side, automatic, width=1280, height=720):
             "controller remains on original display")
         check(audience.evaluate("async()=> (await getScreenDetails()).currentScreen.left") == left,
             "audience remains on selected display")
+        geometry_probe(audience, context, width, height, geometry, f"{side}-{height}-{'automatic' if automatic else 'manual'}")
         control.locator("#increment").click()
         expect(audience.locator("#count")).to_have_text("1")
         check(audience.evaluate("Boolean(document.fullscreenElement)"),
@@ -206,11 +207,49 @@ def probe(p, origin, side, automatic, width=1280, height=720):
             expect(control.locator("#status")).to_have_text("ready")
             audience, report = launch("fullscreen")
             check(report["screen"] == left and report["full"], "one-click relaunch after reconnect")
+            geometry_probe(audience, context, width, height, geometry, f"{side}-{height}-reconnect")
             expect(audience.locator("#count")).to_have_text("1")
             check(control.evaluate("probe.launches") == 2, "two operator launches, no duplicate windows")
         print("CASE PASS:", side, width, height, "automatic", automatic, flush=True)
     finally:
         browser.close()
+
+def geometry_probe(audience, context, width, height, geometry, label):
+    # The fullscreen promise and window geometry may settle at different times.
+    # Measure after the no-activation result, never use CDP to resize the popup.
+    cdp = context.new_cdp_session(audience)
+    measure = """() => ({
+      full: Boolean(document.fullscreenElement),
+      innerWidth, innerHeight, outerWidth, outerHeight,
+      viewportWidth: visualViewport.width, viewportHeight: visualViewport.height,
+      elementWidth: document.documentElement.getBoundingClientRect().width,
+      elementHeight: document.documentElement.getBoundingClientRect().height,
+      screenWidth: screen.width, screenHeight: screen.height,
+      screenX, screenY, devicePixelRatio
+    })"""
+    samples = []
+    matched = False
+    for _ in range(5):
+        snapshot = audience.evaluate(measure)
+        try:
+            window = cdp.send("Browser.getWindowForTarget")
+            snapshot["browserBounds"] = window["bounds"]
+        except Exception as exc:
+            snapshot["browserBoundsError"] = str(exc)
+        samples.append(snapshot)
+        matched = snapshot["full"] and all(
+            abs(snapshot[k] - desired) <= 2
+            for k, desired in [
+                ("innerWidth", width), ("innerHeight", height),
+                ("viewportWidth", width), ("viewportHeight", height),
+                ("elementWidth", width), ("elementHeight", height)]
+        )
+        if matched:
+            break
+        audience.wait_for_timeout(1000)
+    geometry[label] = "PASS" if matched else "FAIL"
+    print("GEOMETRY:", label, json.dumps(samples), flush=True)
+    print("SCREEN FILL:", label, geometry[label], flush=True)
 
 def management_denied(p, origin):
     browser = p.chromium.launch(channel="chrome", headless=True)
@@ -232,12 +271,13 @@ def main():
     Thread(target=server.serve_forever, daemon=True).start()
     origin = "http://127.0.0.1:" + str(server.server_port)
     results = {}
+    geometry = {}
     try:
         with sync_playwright() as p:
             cases = [
-                ("right-720p-automatic", lambda: probe(p, origin, "right", True)),
-                ("left-1080p-automatic", lambda: probe(p, origin, "left", True, 1920, 1080)),
-                ("automatic-denied-manual-fallback", lambda: probe(p, origin, "right", False)),
+                ("right-720p-automatic", lambda: probe(p, origin, "right", True, geometry)),
+                ("left-1080p-automatic", lambda: probe(p, origin, "left", True, geometry, 1920, 1080)),
+                ("automatic-denied-manual-fallback", lambda: probe(p, origin, "right", False, geometry)),
                 ("window-management-denied", lambda: management_denied(p, origin))
             ]
             for name, run in cases:
@@ -251,7 +291,8 @@ def main():
         server.shutdown()
         server.server_close()
     print("RESULTS:", json.dumps(results), flush=True)
-    if any(v != "PASS" for v in results.values()):
+    print("GEOMETRY_RESULTS:", json.dumps(geometry), flush=True)
+    if any(v != "PASS" for v in results.values()) or len(geometry) != 5 or any(v != "PASS" for v in geometry.values()):
         raise SystemExit(1)
 
 if __name__ == "__main__":
