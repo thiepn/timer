@@ -1,0 +1,29 @@
+name: Synthetic Chrome virtual display capability
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'experiments/chrome-virtual-display/**'
+      - '.github/workflows/chrome-virtual-display-probe.yml'
+permissions:
+  contents: read
+jobs:
+  chrome-probe:
+    if: github.head_ref == 'test/chrome-virtual-display-capabilities'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Record browser version and prepare test dependency
+        run: |
+          google-chrome --version
+          python -m pip install playwright==1.57.0
+      - name: Run real Chrome with synthetic external displays
+        run: |
+          python -m py_compile experiments/chrome-virtual-display/probe.py
+          python experiments/chrome-virtual-display/probe.py
